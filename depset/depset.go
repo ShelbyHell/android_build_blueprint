@@ -281,7 +281,13 @@ func boolToByte(b bool) byte {
 func (d DepSet[T]) Hash(hasher *proptools.Hasher, typeName string, hashT func(*proptools.Hasher, T) error) error {
 	var err error
 	var zeroDepSet DepSet[T]
-	hasher.WriteString(fmt.Sprintf(":.depset.DepSet[%s]", typeName))
+	// Write the same bytes as ":.depset.DepSet[" + typeName + "]" without allocating. The
+	// typeName is written only when non-empty, because WriteString("") adds a zero byte.
+	hasher.WriteString(":.depset.DepSet[")
+	if typeName != "" {
+		hasher.WriteString(typeName)
+	}
+	hasher.WriteString("]")
 	if d == zeroDepSet {
 		hasher.WriteByte(0)
 		return nil

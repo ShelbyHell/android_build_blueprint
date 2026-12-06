@@ -108,8 +108,12 @@ func (s UniqueList[T]) Hash(hasher *proptools.Hasher, typeName string, hashT fun
 		return nil
 	}
 	hash := func(hasher *proptools.Hasher) error {
-		hasher.WriteString("[]" + typeName)
-		items := s.ToSlice()
+		hasher.WriteString("[]")
+		if typeName != "" {
+			hasher.WriteString(typeName)
+		}
+		// Hash the shared slice directly; it is immutable, so copying it is unnecessary.
+		items := *s.p
 		hasher.WriteInt(len(items))
 		for i := 0; i < len(items); i++ {
 			if err := hashT(hasher, items[i]); err != nil {
