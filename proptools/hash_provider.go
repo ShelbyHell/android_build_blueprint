@@ -26,6 +26,7 @@ import (
 	"slices"
 	"sort"
 	"strconv"
+	"sync"
 	"text/scanner"
 	"unsafe"
 
@@ -441,7 +442,71 @@ func ContainsConfigurable(value interface{}) bool {
 	return false
 }
 
+// typeMayContainConfigurable reports whether a value of type t can contain a Configurable value.
+// It returns false only when no value of type t can contain one, so the value can be skipped
+// without walking it. Pointers and interfaces are conservatively assumed to possibly contain one,
+// and so are recursive types.
+func typeMayContainConfigurable(t reflect.Type) bool {
+	switch t.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String:
+		return false
+	case reflect.Pointer, reflect.Interface:
+		return true
+	}
+	if mayContain, ok := typeMayContainConfigurableCache.Load(t); ok {
+		return mayContain.(bool)
+	}
+	mayContain := walkTypeMayContainConfigurable(t, map[reflect.Type]bool{})
+	typeMayContainConfigurableCache.Store(t, mayContain)
+	return mayContain
+}
+
+var typeMayContainConfigurableCache sync.Map
+
+// walkTypeMayContainConfigurable walks the type t. A type that is already being walked is
+// conservatively assumed to possibly contain a Configurable, which terminates recursive types.
+func walkTypeMayContainConfigurable(t reflect.Type, inProgress map[reflect.Type]bool) bool {
+	switch t.Kind() {
+	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
+		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
+		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String:
+		return false
+	case reflect.Pointer, reflect.Interface:
+		return true
+	case reflect.Struct:
+		if IsConfigurable(t) {
+			return true
+		}
+		if inProgress[t] {
+			return true
+		}
+		inProgress[t] = true
+		defer delete(inProgress, t)
+		for _, field := range typeFields(t) {
+			if HasTag(field, "blueprint", "allow_configurable_in_provider") {
+				continue
+			}
+			if walkTypeMayContainConfigurable(field.Type, inProgress) {
+				return true
+			}
+		}
+		return false
+	case reflect.Map:
+		return walkTypeMayContainConfigurable(t.Key(), inProgress) ||
+			walkTypeMayContainConfigurable(t.Elem(), inProgress)
+	case reflect.Slice, reflect.Array:
+		return walkTypeMayContainConfigurable(t.Elem(), inProgress)
+	default:
+		return true
+	}
+}
+
 func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool) bool {
+	if v.IsValid() && !typeMayContainConfigurable(v.Type()) {
+		return false
+	}
 	switch v.Kind() {
 	case reflect.Struct:
 		t := v.Type()

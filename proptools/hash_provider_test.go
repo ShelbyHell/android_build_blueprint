@@ -186,6 +186,17 @@ type nestableStruct struct {
 	foo interface{}
 }
 
+type containsConfigurableRecursive struct {
+	Name       string
+	Configured Configurable[string]
+	Children   []containsConfigurableRecursive
+}
+
+type containsConfigurableRecursiveNoConfig struct {
+	Name     string
+	Children []containsConfigurableRecursiveNoConfig
+}
+
 func TestContainsConfigurable(t *testing.T) {
 	testCases := []struct {
 		name   string
@@ -212,6 +223,43 @@ func TestContainsConfigurable(t *testing.T) {
 				S Configurable[string] `blueprint:"allow_configurable_in_provider"`
 			}{},
 			result: false,
+		},
+		{
+			name: "map with configurable value",
+			value: map[string]struct {
+				S Configurable[string]
+			}{"a": {}},
+			result: true,
+		},
+		{
+			name:   "slice of configurable",
+			value:  []Configurable[bool]{{}},
+			result: true,
+		},
+		{
+			name: "nested struct with configurable",
+			value: struct {
+				Inner struct {
+					S []Configurable[string]
+				}
+			}{Inner: struct {
+				S []Configurable[string]
+			}{S: []Configurable[string]{{}}}},
+			result: true,
+		},
+		{
+			name: "recursive type without configurable",
+			value: containsConfigurableRecursiveNoConfig{
+				Children: []containsConfigurableRecursiveNoConfig{{Name: "a"}},
+			},
+			result: false,
+		},
+		{
+			name: "recursive type with configurable",
+			value: containsConfigurableRecursive{
+				Children: []containsConfigurableRecursive{{Configured: Configurable[string]{}}},
+			},
+			result: true,
 		},
 	}
 
