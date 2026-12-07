@@ -18,10 +18,13 @@ import (
 	"bytes"
 	"fmt"
 	"reflect"
+	"slices"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/google/blueprint/gobtools"
+	"github.com/google/blueprint/proptools"
 )
 
 type providerTestModule struct {
@@ -157,6 +160,135 @@ func providerTestMutator(ctx BottomUpMutatorContext) {
 func providerTestAfterMutator(ctx BottomUpMutatorContext) {
 	// Verify reading providerTestUnusedMutatorProvider doesn't panic
 	_, _ = ModuleProvider(ctx, providerTestMutatorInfoProvider)
+}
+
+func TestSparseProviderValues(t *testing.T) {
+	values := providerValues{511: "high", 2: "low", 37: "middle"}
+	var ids []int
+	for id, value := range values.ordered() {
+		ids = append(ids, id)
+		if value != values[id] {
+			t.Fatal("ordered values differ from provider lookup")
+		}
+	}
+	if !slices.Equal(ids, []int{2, 37, 511}) {
+		t.Fatalf("provider order: got %v", ids)
+	}
+	info := commonIncrementalInfo{providerInfo: providerInfo{providers: values}}
+	if info.providerValue(511) != "high" || info.providerValue(510) != nil {
+		t.Fatal("sparse high-ID or missing provider lookup failed")
+	}
+}
+
+func TestConcurrentSparseProviderRestoreReads(t *testing.T) {
+	info := commonIncrementalInfo{
+		incrementalRestored: true,
+		providerInfo:        providerInfo{providers: make(providerValues), providerValuesLock: new(sync.RWMutex)},
+	}
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for id := 0; id < 512; id++ {
+			info.providerRestoreLock.Lock()
+			info.providerValuesLock.Lock()
+			info.providers[id] = id
+			info.providerValuesLock.Unlock()
+			info.providerRestoreLock.Unlock()
+		}
+	}()
+	for reader := 0; reader < 3; reader++ {
+		go func() {
+			defer wg.Done()
+			for id := 0; id < 512; id++ {
+				info.providerValue(id)
+			}
+		}()
+	}
+	wg.Wait()
+	if info.providerValue(511) != 511 {
+		t.Fatal("restored high-ID provider missing")
+	}
+}
+
+func TestConcurrentSparseProviderWritesAndReads(t *testing.T) {
+	info := commonIncrementalInfo{providerInfo: providerInfo{providerValuesLock: new(sync.RWMutex)}}
+	ctx := NewContext()
+	var wg sync.WaitGroup
+	wg.Add(4)
+	go func() {
+		defer wg.Done()
+		for id := 0; id < 256; id++ {
+			ctx.setProviderInternal(&info.providerInfo, &providerKey{id: id, typ: "test"}, id)
+		}
+	}()
+	for reader := 0; reader < 3; reader++ {
+		go func() {
+			defer wg.Done()
+			for id := 0; id < 256; id++ {
+				info.providerValue(id)
+			}
+		}()
+	}
+	wg.Wait()
+	if info.providerValue(255) != 255 {
+		t.Fatal("provider missing after concurrent writes")
+	}
+}
+
+var providerStorageSink any
+
+func BenchmarkProviderValueStorage(b *testing.B) {
+	ids := []int{0, 4, 27, 85, 128, 259, 377, 511}
+	b.Run("dense_512_slots", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			values := make([]any, 512)
+			for _, id := range ids {
+				values[id] = "provider"
+			}
+			providerStorageSink = values
+		}
+	})
+	b.Run("sparse_8_values", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			values := make(providerValues)
+			for _, id := range ids {
+				values[id] = "provider"
+			}
+			providerStorageSink = values
+		}
+	})
+	b.Run("dense_values_and_hashes", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			info := struct {
+				values []any
+				hashes []proptools.Hash
+			}{values: make([]any, 512), hashes: make([]proptools.Hash, 512)}
+			for _, id := range ids {
+				info.values[id] = "provider"
+				info.hashes[id] = proptools.Hash{uint64(id + 1)}
+			}
+			providerStorageSink = info
+		}
+	})
+	b.Run("sparse_values_and_hashes", func(b *testing.B) {
+		b.ReportAllocs()
+		for i := 0; i < b.N; i++ {
+			info := providerInfo{
+				providerValuesLock:         new(sync.RWMutex),
+				providers:                  make(providerValues),
+				providerInitialValueHashes: make(map[int]proptools.Hash),
+			}
+			for _, id := range ids {
+				info.providers[id] = "provider"
+				info.providerInitialValueHashes[id] = proptools.Hash{uint64(id + 1)}
+			}
+			providerStorageSink = info
+		}
+	})
 }
 
 func TestProviders(t *testing.T) {

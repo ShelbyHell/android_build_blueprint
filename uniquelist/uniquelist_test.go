@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"slices"
 	"testing"
+
+	"github.com/google/blueprint/proptools"
 )
 
 func ExampleUniqueList() {
@@ -92,5 +94,45 @@ func TestUniqueList(t *testing.T) {
 				t.Errorf("incorrect Len(), want %v, got %v", w, g)
 			}
 		})
+	}
+}
+
+type hashableList struct {
+	list UniqueList[int]
+}
+
+func (h hashableList) CustomHash(hasher *proptools.Hasher) error {
+	return h.list.Hash(hasher, "int", func(hasher *proptools.Hasher, value int) error {
+		hasher.WriteInt(value)
+		return nil
+	})
+}
+
+func TestUniqueListHashIsImmutable(t *testing.T) {
+	value := hashableList{list: Make([]int{1, 2, 3})}
+	hash, err := proptools.CalculateHash(value)
+	if err != nil {
+		t.Fatal(err)
+	}
+	copy := value.list.ToSlice()
+	copy[0] = 99
+	again, err := proptools.CalculateHash(value)
+	if err != nil || hash != again {
+		t.Fatal("modifying a returned slice changed the canonical list hash")
+	}
+	changed, err := proptools.CalculateHash(hashableList{list: Make(copy)})
+	if err != nil || changed == hash {
+		t.Fatal("changed list contents did not change the hash")
+	}
+}
+
+func BenchmarkUniqueListHash(b *testing.B) {
+	value := hashableList{list: Make(testSlice(4096))}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if _, err := proptools.CalculateHash(value); err != nil {
+			b.Fatal(err)
+		}
 	}
 }

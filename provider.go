@@ -16,6 +16,10 @@ package blueprint
 
 import (
 	"fmt"
+	"iter"
+	"maps"
+	"slices"
+	"sync"
 
 	"github.com/google/blueprint/gobtools"
 	"github.com/google/blueprint/proptools"
@@ -31,13 +35,9 @@ import (
 // value can for the provider for a module can only be set during GenerateBuildActions for the
 // module, and the value can only be retrieved after GenerateBuildActions for the module.
 //
-// Providers are globally registered during init() and given a unique ID.  The value of a provider
-// for a module is stored in an []any indexed by the ID.  If the value of a provider has
-// not been set, the value in the []any will be nil.
-//
-// If the storage used by the provider value arrays becomes too large:
-//  sizeof([]interface) * number of providers * number of modules that have a provider value set
-// then the storage can be replaced with something like a bitwise trie.
+// Providers are globally registered during init() and given a unique ID. Values
+// are stored only for IDs that a module sets, avoiding a registry-sized array of
+// GC-scanned interface slots for every module variant.
 //
 // The purpose of providers is to provide a serializable checkpoint between modules to enable
 // Blueprint to skip parts of the analysis phase when inputs haven't changed.  To that end,
@@ -47,6 +47,19 @@ import (
 // proptools.CloneProperties to do so.
 
 const singletonTag = "singleton"
+
+type providerValues map[int]any
+
+// ordered preserves registry order for cache serialization and debug output.
+func (p providerValues) ordered() iter.Seq2[int, any] {
+	return func(yield func(int, any) bool) {
+		for _, id := range slices.Sorted(maps.Keys(p)) {
+			if !yield(id, p[id]) {
+				return
+			}
+		}
+	}
+}
 
 type typedProviderKey[K any] struct {
 	providerKey
@@ -204,33 +217,35 @@ func (c *Context) setSingletonProvider(s *singletonInfo, provider *providerKey, 
 }
 
 func (c *Context) setProviderInternal(info *providerInfo, provider *providerKey, value any) {
-	if info.providers == nil {
-		info.providers = make([]any, len(providerRegistry))
+	if info.providerValuesLock == nil {
+		info.providerValuesLock = new(sync.RWMutex)
 	}
-
-	if info.providers[provider.id] != nil {
-		panic(fmt.Sprintf("Value of provider %s is already set", provider.typ))
-	}
-
-	info.providers[provider.id] = value
-
-	containsConfigurableChan := make(chan bool)
-	go func() {
-		containsConfigurableChan <- proptools.ContainsConfigurable(value)
+	func() {
+		info.providerValuesLock.Lock()
+		defer info.providerValuesLock.Unlock()
+		if info.providers == nil {
+			info.providers = make(providerValues)
+		}
+		if info.providers[provider.id] != nil {
+			panic(fmt.Sprintf("Value of provider %s is already set", provider.typ))
+		}
+		info.providers[provider.id] = value
 	}()
 
-	if info.providerInitialValueHashes == nil {
-		info.providerInitialValueHashes = make([]proptools.Hash, len(providerRegistry))
+	if proptools.ContainsConfigurable(value) {
+		panic(fmt.Sprintf("Providers can't contain Configurable objects: %s", provider.typ))
 	}
+
 	hash, err := proptools.CalculateHashReflection(value)
 	if err != nil {
 		panic(fmt.Sprintf("Can't set value of provider %s: %s", provider.typ, err.Error()))
 	}
-	info.providerInitialValueHashes[provider.id] = hash
-
-	if <-containsConfigurableChan {
-		panic(fmt.Sprintf("Providers can't contain Configurable objects: %s", provider.typ))
+	info.providerValuesLock.Lock()
+	if info.providerInitialValueHashes == nil {
+		info.providerInitialValueHashes = make(map[int]proptools.Hash)
 	}
+	info.providerInitialValueHashes[provider.id] = hash
+	info.providerValuesLock.Unlock()
 }
 
 // provider returns the value, if any, for a given provider for a module.  Verifies that it is
@@ -242,37 +257,31 @@ func (c *Context) setProviderInternal(info *providerInfo, provider *providerKey,
 func (c *Context) provider(m *moduleInfo, provider *providerKey) (any, bool) {
 	validateProvider(c, m, provider)
 	maybeRestoreProviders(c, &m.commonIncrementalInfo, provider)
-	if len(m.providers) > provider.id {
-		if p := m.providers[provider.id]; p != nil {
-			return p, true
-		}
-	}
-
-	return nil, false
+	p := m.commonIncrementalInfo.providerValue(provider.id)
+	return p, p != nil
 }
 
 func (c *Context) singletonProvider(s *singletonInfo, provider *providerKey) (any, bool) {
 	validateSingletonProvider(s, provider)
 	maybeRestoreProviders(c, &s.commonIncrementalInfo, provider)
-	if len(s.providers) > provider.id {
-		if p := s.providers[provider.id]; p != nil {
-			return p, true
-		}
-	}
-
-	return nil, false
+	p := s.commonIncrementalInfo.providerValue(provider.id)
+	return p, p != nil
 }
 
 func (c *Context) hasProvider(m *moduleInfo, provider *providerKey) bool {
 	validateProvider(c, m, provider)
 	maybeRestoreProviders(c, &m.commonIncrementalInfo, provider)
-	if len(m.providers) > provider.id {
-		if p := m.providers[provider.id]; p != nil {
-			return true
-		}
-	}
+	return m.commonIncrementalInfo.providerValue(provider.id) != nil
+}
 
-	return false
+func (m *commonIncrementalInfo) providerValue(id int) any {
+	if m.providerValuesLock != nil {
+		// Earlier mutator providers can be read while later providers are
+		// being set, in addition to concurrent incremental cache restores.
+		m.providerValuesLock.RLock()
+		defer m.providerValuesLock.RUnlock()
+	}
+	return m.providers[id]
 }
 
 func maybeRestoreProviders(c *Context, m *commonIncrementalInfo, provider *providerKey) {
@@ -280,7 +289,7 @@ func maybeRestoreProviders(c *Context, m *commonIncrementalInfo, provider *provi
 		return
 	}
 
-	if m.incrementalRestored && m.hasUnrestoredProvider[provider.id] {
+	if m.incrementalRestored {
 		func() {
 			m.providerRestoreLock.Lock()
 			defer m.providerRestoreLock.Unlock()
@@ -289,8 +298,10 @@ func maybeRestoreProviders(c *Context, m *commonIncrementalInfo, provider *provi
 				if err != nil {
 					panic(err)
 				}
+				m.providerValuesLock.Lock()
+				defer m.providerValuesLock.Unlock()
 				if m.providers == nil {
-					m.providers = make([]any, len(providerRegistry))
+					m.providers = make(providerValues)
 				}
 				if m.providers[provider.id] != nil {
 					panic(fmt.Sprintf("Value of provider %s is already set", provider.typ))

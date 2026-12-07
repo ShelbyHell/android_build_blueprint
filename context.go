@@ -703,8 +703,9 @@ type moduleInfo struct {
 }
 
 type providerInfo struct {
-	providers                  []interface{}
-	providerInitialValueHashes []proptools.Hash
+	providerValuesLock         *sync.RWMutex
+	providers                  providerValues
+	providerInitialValueHashes map[int]proptools.Hash
 }
 
 // @auto-generate: gob
@@ -1069,6 +1070,9 @@ func (c *Context) RegisterSingletonType(name string, factory SingletonFactory, p
 		singleton: factory(),
 		name:      name,
 		parallel:  parallel,
+		commonIncrementalInfo: commonIncrementalInfo{
+			providerInfo: providerInfo{providerValuesLock: new(sync.RWMutex)},
+		},
 	})
 }
 
@@ -2096,6 +2100,9 @@ func (c *Context) createVariations(origModule *moduleInfo, mutator *mutatorInfo,
 
 		m := *origModule
 		newModule := &m
+		// The lock is a pointer so cloning module metadata never copies an
+		// active mutex. Each new variant owns its own storage and lock.
+		newModule.providerValuesLock = new(sync.RWMutex)
 		newLogicModule.setInfo(newModule)
 		newModule.directDeps = slices.Clone(origModule.directDeps)
 		newModule.reverseDeps = nil
@@ -2103,8 +2110,10 @@ func (c *Context) createVariations(origModule *moduleInfo, mutator *mutatorInfo,
 		newModule.logicModule = newLogicModule
 		newModule.variant = newVariant(origModule, mutator.name, variationName)
 		newModule.properties = newProperties
-		newModule.providers = slices.Clone(origModule.providers)
-		newModule.providerInitialValueHashes = slices.Clone(origModule.providerInitialValueHashes)
+		origModule.providerValuesLock.RLock()
+		newModule.providers = maps.Clone(origModule.providers)
+		newModule.providerInitialValueHashes = maps.Clone(origModule.providerInitialValueHashes)
+		origModule.providerValuesLock.RUnlock()
 		newModule.transitionInfos = slices.Clone(origModule.transitionInfos)
 
 		newModules = append(newModules, newModule)
@@ -2906,8 +2915,31 @@ func (worker *parallelVisitWorker) pause(until *moduleInfo) {
 	<-unpause
 }
 
-// parallelVisitLimit is the maximum number of visitors that can be simultaneously active in parallelVisit.
-var parallelVisitLimit = runtime.NumCPU() * 2
+// parallelVisitLimit is the maximum number of visitors that can be simultaneously
+// active in parallelVisit. The analysis cap lets memory-constrained builds use
+// all CPUs for Go and GC without multiplying the number of in-flight modules.
+func parallelVisitLimit() int {
+	limit := runtime.GOMAXPROCS(0) * 2
+	if value := os.Getenv("SOONG_MAX_ANALYSIS_JOBS"); value != "" {
+		jobs, err := strconv.Atoi(value)
+		if err != nil || jobs <= 0 {
+			panic("SOONG_MAX_ANALYSIS_JOBS must be a positive integer")
+		}
+		limit = min(limit, jobs)
+	}
+	return limit
+}
+
+func providerValidationLimit() int {
+	limit := parallelVisitLimit()
+	if os.Getenv("SOONG_MAX_ANALYSIS_JOBS") != "" {
+		// This pass overlaps Ninja writing and retains scratch space while
+		// rehashing providers. Keep its low-memory concurrency at eight even
+		// when module generation is allowed to use more workers.
+		limit = min(limit, 8)
+	}
+	return limit
+}
 
 // parallelVisitBatchSize is the number of visitors that will be batched together and passed to a single
 // parallelVisitWorker in order to reduce channel communication overhead.  Setting this value higher
@@ -3758,7 +3790,7 @@ func (c *Context) runMutator(config interface{}, mutatorGroup []*mutatorInfo,
 		}
 	}()
 
-	visitErrs := parallelVisit(c.iterateAllVariants(), direction.orderer(), parallelVisitLimit, visit)
+	visitErrs := parallelVisit(c.iterateAllVariants(), direction.orderer(), parallelVisitLimit(), visit)
 
 	if len(visitErrs) > 0 {
 		return nil, visitErrs
@@ -3975,7 +4007,7 @@ func (c *Context) generateModuleBuildActions(config interface{},
 		}
 	}()
 
-	visitErrs := parallelVisit(c.iterateAllVariants(), bottomUpVisitor, parallelVisitLimit,
+	visitErrs := parallelVisit(c.iterateAllVariants(), bottomUpVisitor, parallelVisitLimit(),
 		func(module *moduleInfo, pause pauseFunc) bool {
 			module.cachedUniqueName = c.nameInterface.UniqueName(newNamespaceContext(module), module.group.name)
 			sanitizedName := toNinjaName(module.cachedUniqueName)
@@ -4033,7 +4065,11 @@ func (c *Context) generateModuleBuildActions(config interface{},
 
 					module.logicModule.GenerateBuildActions(mctx)
 				}
-				module.calculateProviderHash()
+				if c.GetIncrementalEnabled() {
+					// Aggregate dependency hashes are only consumed by the
+					// incremental cache; ordinary builds do not need them.
+					module.calculateProviderHash()
+				}
 			}()
 
 			module.finishedGenerateBuildActions = true
@@ -4174,7 +4210,7 @@ func (c *Context) generateOneSingletonBuildActions(config interface{},
 			}
 
 			var providerHashes []ProviderHash
-			for i, p := range info.providers {
+			for i, p := range info.providers.ordered() {
 				if p == nil {
 					continue
 				}
@@ -4274,7 +4310,7 @@ func (c *Context) restoreSingleton(info *singletonInfo) {
 	}
 
 	info.incrementalRestored = true
-	info.providerInitialValueHashes = make([]proptools.Hash, len(providerRegistry))
+	info.providerInitialValueHashes = make(map[int]proptools.Hash)
 	info.hasUnrestoredProvider = make([]bool, len(providerRegistry))
 	for _, provider := range data.ProviderHashes {
 		info.hasUnrestoredProvider[provider.Id.id] = true
@@ -4312,7 +4348,8 @@ func (c *Context) generateParallelSingletonBuildActions(config interface{},
 		}
 	}()
 
-	for _, info := range singletons {
+	singletonEvents := make([]metrics.EventHandler, len(singletons))
+	for i, info := range singletons {
 		if !info.parallel {
 			// Skip any singletons registered with parallel=false.
 			continue
@@ -4320,12 +4357,20 @@ func (c *Context) generateParallelSingletonBuildActions(config interface{},
 		wg.Add(1)
 		go func(inf *singletonInfo) {
 			defer wg.Done()
-			newDeps, newErrs := c.generateOneSingletonBuildActions(config, inf, liveGlobals)
-			depsCh <- newDeps
-			errsCh <- newErrs
+			events := &singletonEvents[i]
+			events.Begin("singleton:" + inf.name)
+			pprof.Do(c.Context, pprof.Labels("singleton", inf.name), func(context.Context) {
+				newDeps, newErrs := c.generateOneSingletonBuildActions(config, inf, liveGlobals)
+				depsCh <- newDeps
+				errsCh <- newErrs
+			})
+			events.End("singleton:" + inf.name)
 		}(info)
 	}
 	wg.Wait()
+	for i := range singletonEvents {
+		c.EventHandler.AddCompletedEvents(singletonEvents[i].CompletedEvents())
+	}
 
 	cancelCh <- struct{}{}
 	<-cancelCh
@@ -5229,9 +5274,9 @@ func (c *Context) VerifyProvidersWereUnchanged() []error {
 		return []error{ErrBuildActionsNotReady}
 	}
 
-	errors := parallelVisitSimple(c.iterateAllVariants(), 1000, func(m *moduleInfo, _ int) []error {
+	errors := parallelVisitSimple(c.iterateAllVariants(), providerValidationLimit(), func(m *moduleInfo, _ int) []error {
 		var errors []error
-		for i, provider := range m.providers {
+		for i, provider := range m.providers.ordered() {
 			if provider != nil {
 				hash, err := proptools.CalculateHashReflection(provider)
 				if err != nil {
@@ -5241,8 +5286,12 @@ func (c *Context) VerifyProvidersWereUnchanged() []error {
 				if m.providerInitialValueHashes[i] != hash {
 					errors = append(errors, fmt.Errorf("provider %q on module %q was modified after being set", providerRegistry[i].typ, m.Name()))
 				}
-			} else if m.providerInitialValueHashes[i] != proptools.ZeroHash && !m.hasUnrestoredProvider[i] {
-				// This should be unreachable, because in setProvider we check if the provider has already been set.
+			}
+		}
+		for _, i := range slices.Sorted(maps.Keys(m.providerInitialValueHashes)) {
+			hash := m.providerInitialValueHashes[i]
+			unrestored := i < len(m.hasUnrestoredProvider) && m.hasUnrestoredProvider[i]
+			if hash != proptools.ZeroHash && m.providers[i] == nil && !unrestored {
 				errors = append(errors, fmt.Errorf("provider %q on module %q was unset somehow, this is an internal error", providerRegistry[i].typ, m.Name()))
 			}
 		}
@@ -5635,7 +5684,7 @@ func (c *Context) writeAllModuleActions(nw *ninjaWriter, shardNinja bool, ninjaF
 			wg.Add(1)
 			go func() {
 				defer wg.Done()
-				parallelVisitSimple(slices.Values(modules), parallelVisitLimit,
+				parallelVisitSimple(slices.Values(modules), parallelVisitLimit(),
 					func(m *moduleInfo, _ int) []error {
 						if !m.incrementalRestored {
 							m.cacheModuleBuildActions(c.EncContext, c.keyValueStoreCache)
@@ -5709,6 +5758,12 @@ func parallelVisitSimple(moduleIter iter.Seq[*moduleInfo], limit int, visit func
 	return errors
 }
 func (c *Context) writeIncrementalModules(modules []*moduleInfo, baseWriter *ninjaWriter) error {
+	if !c.GetIncrementalEnabled() {
+		// Without an incremental cache, stream directly to the shard writer.
+		// Buffering and cloning every module's Ninja text only adds memory.
+		return c.writeModuleAction(modules, baseWriter)
+	}
+
 	// Use a sync.Pool to reuse buffers and reduce memory allocations.
 	bufferPool := sync.Pool{
 		New: func() any {
@@ -5723,7 +5778,7 @@ func (c *Context) writeIncrementalModules(modules []*moduleInfo, baseWriter *nin
 		writeSignals[i] = make(chan struct{})
 	}
 
-	errs := parallelVisitSimple(slices.Values(modules), parallelVisitLimit, func(m *moduleInfo, idx int) []error {
+	errs := parallelVisitSimple(slices.Values(modules), parallelVisitLimit(), func(m *moduleInfo, idx int) []error {
 		var moduleBytes []byte
 		var err error
 
@@ -5969,7 +6024,7 @@ func (c *Context) deduplicateOrderOnlyDeps(modules []*moduleInfo) *localBuildAct
 		return true
 	})
 
-	parallelVisit(slices.Values(modules), unorderedVisitorImpl{}, parallelVisitLimit,
+	parallelVisit(slices.Values(modules), unorderedVisitorImpl{}, parallelVisitLimit(),
 		func(m *moduleInfo, pause pauseFunc) bool {
 			for _, def := range m.actionDefs.buildDefs {
 				if info, loaded := c.orderOnlyStrings.Load(def.OrderOnlyStrings); loaded {
@@ -6300,7 +6355,7 @@ func getModuleDebugJson(evaluator proptools.ConfigurableEvaluator, module *modul
 		}(),
 		Providers: func() []providerJson {
 			result := make([]providerJson, 0, len(module.providers))
-			for _, p := range module.providers {
+			for _, p := range module.providers.ordered() {
 				pj := providerJson{}
 				include := false
 

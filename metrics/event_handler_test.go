@@ -57,6 +57,25 @@ func TestEventNesting(t *testing.T) {
 	}
 }
 
+func TestAddCompletedParallelEvents(t *testing.T) {
+	parent := EventHandler{}
+	parent.Begin("parallel")
+	worker := EventHandler{}
+	worker.Begin("singleton:androidmk")
+	worker.End("singleton:androidmk")
+	child := worker.CompletedEvents()[0]
+	parent.AddCompletedEvents(worker.CompletedEvents())
+	parent.End("parallel")
+	events := parent.CompletedEvents()
+	if events[0].Id != "parallel.singleton:androidmk" ||
+		!events[0].Start.Equal(child.Start) || events[0].RuntimeNanoseconds() != child.RuntimeNanoseconds() {
+		t.Fatal("merging worker events did not preserve scope and timing")
+	}
+	if worker.CompletedEvents()[0].Id != "singleton:androidmk" {
+		t.Fatal("merging modified the worker event")
+	}
+}
+
 func TestEventOverlap(t *testing.T) {
 	defer func() {
 		r := fmt.Sprintf("%v", recover())

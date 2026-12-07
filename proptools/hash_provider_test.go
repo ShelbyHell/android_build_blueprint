@@ -1,6 +1,7 @@
 package proptools
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 	"testing"
@@ -26,6 +27,32 @@ func TestHashingMapGetsSameResults(t *testing.T) {
 	fourth := mustHash(t, data)
 	if first != second || second != third || third != fourth {
 		t.Fatal("Did not get the same result every time for a map")
+	}
+}
+
+func TestHasherDoesNotRetainGraphReferences(t *testing.T) {
+	hasher := NewHasher()
+	value := reflect.ValueOf(map[string]any{"provider": &struct{ Name string }{Name: "module"}})
+	if err := hasher.CalculateHashReflection(value); err != nil {
+		t.Fatal(err)
+	}
+	state := hasher.mapStateCache
+	if state == nil {
+		t.Fatal("expected reusable map scratch space")
+	}
+	for _, values := range [][]reflect.Value{state.keys[:cap(state.keys)], state.values[:cap(state.values)]} {
+		for _, value := range values {
+			if value.IsValid() {
+				t.Fatal("map scratch space retained a key or value")
+			}
+		}
+	}
+	if len(hasher.ptrs) == 0 {
+		t.Fatal("expected a provider pointer in the active hash cache")
+	}
+	hasher.release()
+	if len(hasher.ptrs) != 0 || len(hasher.visiting) != 0 {
+		t.Fatal("idle pooled hasher retained provider pointers")
 	}
 }
 
@@ -198,6 +225,14 @@ type containsConfigurableRecursiveNoConfig struct {
 }
 
 func TestContainsConfigurable(t *testing.T) {
+	type recursiveProvider struct {
+		Value any
+		Next  *recursiveProvider
+	}
+	plainCycle := &recursiveProvider{Value: "plain"}
+	plainCycle.Next = plainCycle
+	configuredCycle := &recursiveProvider{Value: Configurable[string]{}}
+	configuredCycle.Next = configuredCycle
 	testCases := []struct {
 		name   string
 		value  any
@@ -261,10 +296,53 @@ func TestContainsConfigurable(t *testing.T) {
 			},
 			result: true,
 		},
+		{
+			name:   "interface containing configurable",
+			value:  []any{struct{ Value any }{Value: Configurable[string]{}}},
+			result: true,
+		},
+		{
+			name:   "map containing configurable",
+			value:  map[string]any{"value": &Configurable[string]{}},
+			result: true,
+		},
+		{
+			name:   "array containing configurable",
+			value:  [1]Configurable[string]{},
+			result: true,
+		},
+		{
+			name:   "empty configurable slice",
+			value:  []Configurable[string]{},
+			result: false,
+		},
+		{
+			name:   "nil configurable pointer",
+			value:  (*Configurable[string])(nil),
+			result: false,
+		},
+		{
+			name:   "plain pointer cycle",
+			value:  plainCycle,
+			result: false,
+		},
+		{
+			name:   "configurable pointer cycle",
+			value:  configuredCycle,
+			result: true,
+		},
+		{
+			name: "allowed dynamic configurable",
+			value: struct {
+				Value any `blueprint:"allow_configurable_in_provider"`
+			}{Value: Configurable[string]{}},
+			result: false,
+		},
 	}
 
 	for _, testCase := range testCases {
 		t.Run(testCase.name, func(t *testing.T) {
+			t.Parallel()
 			got := ContainsConfigurable(testCase.value)
 			if got != testCase.result {
 				t.Errorf("expected %v, got %v", testCase.value, got)
@@ -381,6 +459,35 @@ func BenchmarkCalculateHashReflection(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+func BenchmarkContainsConfigurablePaths(b *testing.B) {
+	type path struct {
+		Base, Relative string
+		Components     []string
+	}
+	paths := make([]any, 4096)
+	for i := range paths {
+		paths[i] = &path{Base: "out", Relative: "object.o", Components: []string{"soong", "objects"}}
+	}
+	b.ReportAllocs()
+	b.ResetTimer()
+	for i := 0; i < b.N; i++ {
+		if ContainsConfigurable(paths) {
+			b.Fatal("unexpected configurable")
+		}
+	}
+}
+
+func BenchmarkHashSmallProviderFreshHasher(b *testing.B) {
+	value := reflect.ValueOf(&struct{ Name string }{Name: "module"})
+	b.ReportAllocs()
+	for i := 0; i < b.N; i++ {
+		hasher := NewHasher()
+		if err := hasher.CalculateHashReflection(value); err != nil {
+			b.Fatal(err)
+		}
 	}
 }
 

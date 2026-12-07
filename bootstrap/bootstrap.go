@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 
 	"github.com/google/blueprint"
@@ -868,7 +869,13 @@ func (s *singleton) GenerateBuildActions(ctx blueprint.SingletonContext) {
 		}
 
 		envAssignments := ""
-		for k, v := range i.Env {
+		envKeys := make([]string, 0, len(i.Env))
+		for k := range i.Env {
+			envKeys = append(envKeys, k)
+		}
+		slices.Sort(envKeys)
+		for _, k := range envKeys {
+			v := i.Env[k]
 			// NB: This is rife with quoting issues but we don't care because we trust
 			// soong_ui to not abuse this facility too much
 			envAssignments += k + "=" + v + " "

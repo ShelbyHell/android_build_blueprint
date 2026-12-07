@@ -90,6 +90,19 @@ func (h *EventHandler) End(name string) {
 	h.scopeStartTimes = h.scopeStartTimes[:len(h.scopeStartTimes)-1]
 }
 
+// AddCompletedEvents merges events from an independent handler into the current
+// scope. Call this after the handlers' goroutines have joined, since EventHandler
+// itself is not concurrency-safe.
+func (h *EventHandler) AddCompletedEvents(events []Event) {
+	prefix := strings.Join(h.scopeIds, ".")
+	for _, event := range events {
+		if prefix != "" {
+			event.Id = prefix + "." + event.Id
+		}
+		h.completedEvents = append(h.completedEvents, event)
+	}
+}
+
 // CompletedEvents returns all events which have been completed, after
 // validation.
 // It is an error to call this method if there are still ongoing events, or

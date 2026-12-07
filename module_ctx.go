@@ -21,6 +21,7 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"text/scanner"
 
 	"github.com/google/blueprint/parser"
@@ -135,6 +136,9 @@ func (m ModuleBase) info() *moduleInfo {
 }
 
 func (m *ModuleBase) setInfo(moduleInfo *moduleInfo) {
+	if moduleInfo.providerValuesLock == nil {
+		moduleInfo.providerValuesLock = new(sync.RWMutex)
+	}
 	m.moduleInfo = moduleInfo
 }
 
@@ -169,7 +173,7 @@ func (m ModuleProxy) IsNil() bool {
 type IncrementalMetricsInfo struct {
 	IncrementalRestored        bool
 	HasUnrestoredProvider      []bool
-	ProviderInitialValueHashes []proptools.Hash
+	ProviderInitialValueHashes map[int]proptools.Hash
 	IncrementalSupported       bool
 }
 

@@ -26,11 +26,11 @@ import (
 	"slices"
 	"sort"
 	"strconv"
-	"sync"
 	"text/scanner"
 	"unsafe"
 
 	"github.com/google/blueprint/pool"
+	"github.com/google/blueprint/syncmap"
 )
 
 var hasherPool = pool.New[Hasher]()
@@ -86,7 +86,7 @@ func CalculateHashReflection(value any) (Hash, error) {
 	}
 
 	hasher := hasherPool.Get()
-	defer hasherPool.Put(hasher)
+	defer hasher.release()
 	hasher.reset()
 
 	v := reflect.ValueOf(value)
@@ -101,7 +101,7 @@ func CalculateHashReflection(value any) (Hash, error) {
 // CalculateHash calculates the hash of a value that implements CustomHash.
 func CalculateHash[T CustomHash](v T) (Hash, error) {
 	hasher := hasherPool.Get()
-	defer hasherPool.Put(hasher)
+	defer hasher.release()
 	hasher.reset()
 
 	// We need to distinguish A from *A.
@@ -121,10 +121,10 @@ type Hasher struct {
 	mapStateCache *mapState
 }
 
-// Preallocate the ptrs map in the hasher to a value slightly larger than the maximum number of pointers
-// seen in a call to CalculateHash to avoid allocations.  The hasher objects are reused in a pool, so the
-// total number of these maps will be small.
-const ptrsMapSize = 16384
+// Start small and let maps grow for large providers. Aggressive GC can discard
+// pooled hashers, so reserving the largest graph size on every cold hash adds
+// substantial allocation pressure even for providers with just one pointer.
+const ptrsMapSize = 64
 
 type mapState struct {
 	indexes []int
@@ -187,6 +187,14 @@ func (hasher *Hasher) reset() {
 	clear(hasher.visiting)
 }
 
+func (hasher *Hasher) release() {
+	// Keep reusable storage, but do not let idle pooled hashers retain the
+	// provider graphs that their pointer-cache keys reference.
+	clear(hasher.ptrs)
+	clear(hasher.visiting)
+	hasherPool.Put(hasher)
+}
+
 func (hasher *Hasher) WriteUint64(i uint64) {
 	binary.LittleEndian.PutUint64(hasher.int64Buf[:], i)
 	hasher.Write(hasher.int64Buf[:])
@@ -236,6 +244,13 @@ func (hasher *Hasher) getMapState(size int) *mapState {
 }
 
 func (hasher *Hasher) putMapState(s *mapState) {
+	// Reflect values retain the map keys and values. Clear them before
+	// caching scratch space, including when the next map is smaller.
+	clear(s.keys)
+	clear(s.values)
+	s.keys = s.keys[:0]
+	s.values = s.values[:0]
+	s.indexes = s.indexes[:0]
 	if hasher.mapStateCache == nil || cap(hasher.mapStateCache.indexes) < cap(s.indexes) {
 		hasher.mapStateCache = s
 	}
@@ -433,6 +448,48 @@ func compare_values(x, y reflect.Value) int {
 	}
 }
 
+var configurableTypeCache syncmap.SyncMap[reflect.Type, bool]
+
+// typeCanContainConfigurable rules out types whose values never need scanning.
+// Interfaces and recursive types remain conservative: their values must still
+// be checked, including any dynamically contained Configurable objects.
+func typeCanContainConfigurable(typ reflect.Type) bool {
+	if result, ok := configurableTypeCache.Load(typ); ok {
+		return result
+	}
+	result := typeCanContainConfigurableInternal(typ, make(map[reflect.Type]bool))
+	configurableTypeCache.Store(typ, result)
+	return result
+}
+
+func typeCanContainConfigurableInternal(typ reflect.Type, visiting map[reflect.Type]bool) bool {
+	if visiting[typ] {
+		return true
+	}
+	visiting[typ] = true
+	defer delete(visiting, typ)
+	switch typ.Kind() {
+	case reflect.Interface:
+		return true
+	case reflect.Pointer, reflect.Slice, reflect.Array:
+		return typeCanContainConfigurableInternal(typ.Elem(), visiting)
+	case reflect.Map:
+		return typeCanContainConfigurableInternal(typ.Key(), visiting) ||
+			typeCanContainConfigurableInternal(typ.Elem(), visiting)
+	case reflect.Struct:
+		if IsConfigurable(typ) {
+			return true
+		}
+		for _, field := range typeFields(typ) {
+			if !HasTag(field, "blueprint", "allow_configurable_in_provider") &&
+				typeCanContainConfigurableInternal(field.Type, visiting) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func ContainsConfigurable(value interface{}) bool {
 	ptrs := make(map[uintptr]bool)
 	v := reflect.ValueOf(value)
@@ -442,70 +499,12 @@ func ContainsConfigurable(value interface{}) bool {
 	return false
 }
 
-// typeMayContainConfigurable reports whether a value of type t can contain a Configurable value.
-// It returns false only when no value of type t can contain one, so the value can be skipped
-// without walking it. Pointers and interfaces are conservatively assumed to possibly contain one,
-// and so are recursive types.
-func typeMayContainConfigurable(t reflect.Type) bool {
-	switch t.Kind() {
-	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String:
-		return false
-	case reflect.Pointer, reflect.Interface:
-		return true
-	}
-	if mayContain, ok := typeMayContainConfigurableCache.Load(t); ok {
-		return mayContain.(bool)
-	}
-	mayContain := walkTypeMayContainConfigurable(t, map[reflect.Type]bool{})
-	typeMayContainConfigurableCache.Store(t, mayContain)
-	return mayContain
-}
-
-var typeMayContainConfigurableCache sync.Map
-
-// walkTypeMayContainConfigurable walks the type t. A type that is already being walked is
-// conservatively assumed to possibly contain a Configurable, which terminates recursive types.
-func walkTypeMayContainConfigurable(t reflect.Type, inProgress map[reflect.Type]bool) bool {
-	switch t.Kind() {
-	case reflect.Bool, reflect.Int, reflect.Int8, reflect.Int16, reflect.Int32, reflect.Int64,
-		reflect.Uint, reflect.Uint8, reflect.Uint16, reflect.Uint32, reflect.Uint64, reflect.Uintptr,
-		reflect.Float32, reflect.Float64, reflect.Complex64, reflect.Complex128, reflect.String:
-		return false
-	case reflect.Pointer, reflect.Interface:
-		return true
-	case reflect.Struct:
-		if IsConfigurable(t) {
-			return true
-		}
-		if inProgress[t] {
-			return true
-		}
-		inProgress[t] = true
-		defer delete(inProgress, t)
-		for _, field := range typeFields(t) {
-			if HasTag(field, "blueprint", "allow_configurable_in_provider") {
-				continue
-			}
-			if walkTypeMayContainConfigurable(field.Type, inProgress) {
-				return true
-			}
-		}
-		return false
-	case reflect.Map:
-		return walkTypeMayContainConfigurable(t.Key(), inProgress) ||
-			walkTypeMayContainConfigurable(t.Elem(), inProgress)
-	case reflect.Slice, reflect.Array:
-		return walkTypeMayContainConfigurable(t.Elem(), inProgress)
-	default:
-		return true
-	}
-}
-
 func containsConfigurableInternal(v reflect.Value, ptrs map[uintptr]bool) bool {
-	if v.IsValid() && !typeMayContainConfigurable(v.Type()) {
-		return false
+	switch v.Kind() {
+	case reflect.Struct, reflect.Map, reflect.Slice, reflect.Array, reflect.Pointer:
+		if !typeCanContainConfigurable(v.Type()) {
+			return false
+		}
 	}
 	switch v.Kind() {
 	case reflect.Struct:

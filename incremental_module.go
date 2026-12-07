@@ -125,7 +125,7 @@ func (m *moduleInfo) restoreModuleBuildActions(ctx *Context) bool {
 
 	// Restore the module from the cache.
 	if m.providerInitialValueHashes == nil {
-		m.providerInitialValueHashes = make([]proptools.Hash, len(providerRegistry))
+		m.providerInitialValueHashes = make(map[int]proptools.Hash)
 	}
 
 	m.hasUnrestoredProvider = make([]bool, len(providerRegistry))
@@ -179,7 +179,17 @@ type stringList []string
 // all transitive dependencies into moduleInfo.transitiveProvidersHash.
 func (m *moduleInfo) calculateProviderHash() {
 	var err error
-	m.providersHash, err = proptools.CalculateHash(hashList(m.providerInitialValueHashes))
+	// Preserve the existing cache hash representation, including zero slots,
+	// without retaining a full registry-sized array on every module. Only
+	// incremental builds request this temporary aggregate representation.
+	var hashes hashList
+	if m.providerInitialValueHashes != nil {
+		hashes = make(hashList, len(providerRegistry))
+		for id, hash := range m.providerInitialValueHashes {
+			hashes[id] = hash
+		}
+	}
+	m.providersHash, err = proptools.CalculateHash(hashes)
 	if err != nil {
 		panic(newPanicErrorf(err, "failed to calculate providers hash"))
 	}
@@ -198,7 +208,7 @@ func (m *moduleInfo) calculateProviderHash() {
 func (m *moduleInfo) cacheModuleBuildActions(ctx gobtools.EncContext, buildActionsCache *KeyValueStoreCache) {
 	var providerHashes []ProviderHash
 
-	for i, p := range m.providers {
+	for i, p := range m.providers.ordered() {
 		if p != nil && providerRegistry[i].mutator == "" {
 			err := buildActionsCache.writeProvider(ctx, m.providerInitialValueHashes[i],
 				CachedProvider{

@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"hash/fnv"
 	"reflect"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -1056,6 +1057,64 @@ func Test_parallelVisit(t *testing.T) {
 			}
 		}
 	})
+}
+
+func TestAnalysisConcurrencyLimits(t *testing.T) {
+	previous := runtime.GOMAXPROCS(12)
+	defer runtime.GOMAXPROCS(previous)
+	tests := []struct {
+		name                      string
+		cpus, analysis, providers int
+		cap                       string
+	}{
+		{name: "normal host", cpus: 12, analysis: 24, providers: 24},
+		{name: "all CPUs with bounded work", cpus: 12, cap: "12", analysis: 12, providers: 8},
+		{name: "smaller analysis cap", cpus: 12, cap: "6", analysis: 6, providers: 6},
+		{name: "CPU override", cpus: 2, cap: "12", analysis: 4, providers: 4},
+		{name: "single analysis worker", cpus: 12, cap: "1", analysis: 1, providers: 1},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			t.Setenv("SOONG_MAX_ANALYSIS_JOBS", tt.cap)
+			runtime.GOMAXPROCS(tt.cpus)
+			if got := parallelVisitLimit(); got != tt.analysis {
+				t.Fatalf("analysis workers: got %d, want %d", got, tt.analysis)
+			}
+			if got := providerValidationLimit(); got != tt.providers {
+				t.Fatalf("provider workers: got %d, want %d", got, tt.providers)
+			}
+		})
+	}
+}
+
+func TestModuleNinjaStreaming(t *testing.T) {
+	ctx := bpSetup(t, `
+		foo_module {
+			name: "A",
+			outputs: ["A"],
+			order_only: ["shared"],
+		}
+		bar_module {
+			name: "B",
+			outputs: ["B"],
+			deps: ["A"],
+		}
+	`)
+	if _, errs := ctx.PrepareBuildActions(nil); len(errs) > 0 {
+		t.Fatalf("PrepareBuildActions: %v", errs)
+	}
+	modules := slices.Collect(ctx.iterateAllVariants())
+	var streamed, buffered bytes.Buffer
+	if err := ctx.writeIncrementalModules(modules, newNinjaWriter(&streamed)); err != nil {
+		t.Fatal(err)
+	}
+	ctx.SetIncrementalEnabled(true)
+	if err := ctx.writeIncrementalModules(modules, newNinjaWriter(&buffered)); err != nil {
+		t.Fatal(err)
+	}
+	if streamed.Len() == 0 || !bytes.Equal(streamed.Bytes(), buffered.Bytes()) {
+		t.Fatal("streaming must preserve the buffered writer's Ninja output")
+	}
 }
 
 func TestDeduplicateOrderOnlyDeps(t *testing.T) {
